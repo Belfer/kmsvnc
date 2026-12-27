@@ -128,6 +128,10 @@ struct kmsvnc_drm_data
     char *kms_cursor_buf;
     size_t kms_cursor_buf_len;
     struct kmsvnc_drm_gamma_data *gamma;
+    // follow_fb: re-read the plane's framebuffer every frame (page flips,
+    // direct scanout). skip_fb_id: last framebuffer we could not capture.
+    char follow_fb;
+    uint32_t skip_fb_id;
 };
 
 struct kmsvnc_va_data

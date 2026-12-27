@@ -555,9 +555,26 @@ int main(int argc, char **argv)
         between_frames();
         if (kmsvnc->server->clientHead)
         {
-            kmsvnc->drm->funcs->sync_start(kmsvnc->drm->prime_fd);
-            kmsvnc->drm->funcs->convert(kmsvnc->drm->mapped, kmsvnc->drm->mfb->width, kmsvnc->drm->mfb->height, kmsvnc->buf1);
-            kmsvnc->drm->funcs->sync_end(kmsvnc->drm->prime_fd);
+            char resized = 0;
+            drm_follow_fb(&resized);
+            if (resized) {
+                // the app on the plane changed resolution: new VNC framebuffer
+                size_t len = kmsvnc->drm->mfb->width * kmsvnc->drm->mfb->height * BYTES_PER_PIXEL;
+                char *nbuf = calloc(1, len), *nbuf1 = calloc(1, len);
+                if (!nbuf || !nbuf1) {
+                    free(nbuf);
+                    free(nbuf1);
+                    fprintf(stderr, "memory allocation error at %s:%d\n", __FILE__, __LINE__);
+                    break;
+                }
+                char *old = kmsvnc->buf, *old1 = kmsvnc->buf1;
+                kmsvnc->buf = nbuf;
+                kmsvnc->buf1 = nbuf1;
+                rfbNewFramebuffer(kmsvnc->server, kmsvnc->buf, kmsvnc->drm->mfb->width, kmsvnc->drm->mfb->height, 8, 3, 4);
+                free(old);
+                free(old1);
+            }
+            drm_capture(kmsvnc->buf1);
             update_screen_buf(kmsvnc->buf, kmsvnc->buf1, kmsvnc->drm->mfb->width, kmsvnc->drm->mfb->height);
             if (kmsvnc->capture_cursor) {
                 cursor_frame++;

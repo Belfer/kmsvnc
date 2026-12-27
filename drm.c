@@ -32,6 +32,8 @@
 
 extern struct kmsvnc_data *kmsvnc;
 
+static int drm_kmsbuf_follow(void);
+
 /*
  * drmModeGetFB2 needs the GETFB2 ioctl (Linux >= 5.7). Older kernels, such as the
  * 4.4 BSP kernels on Rockchip handhelds, only have GETFB. Fall back to it and build
@@ -762,6 +764,11 @@ int drm_vendors() {
         // virgl does not work
         if (drm_kmsbuf_dumb()) return 1;
     }
+    else if (strcmp(driver_name, "rockchip") == 0)
+    {
+        // direct scanout flips client buffers on the primary plane
+        if (drm_kmsbuf_follow()) return 1;
+    }
     else if (strcmp(driver_name, "test-prime") == 0)
     {
         if (check_pixfmt_non_vaapi()) return 1;
@@ -816,4 +823,193 @@ int drm_vendors() {
     }
 
     return 0;
+}
+
+/*
+ * Following page flips (direct scanout, e.g. ArmoryOS's compositor).
+ *
+ * With direct scanout the primary plane shows a different client buffer
+ * every frame, and its size and format follow the app. In follow mode the
+ * plane's framebuffer is re-read every frame and remapped when it changes.
+ * Buffers are mapped through PRIME (dma-buf mmap, which also works for
+ * buffers the display imported from the GPU or a dma-heap), falling back to
+ * a dumb-buffer map. Every GEM handle GETFB/GETFB2 hands out is closed again.
+ * A framebuffer we cannot read is skipped; the last good frame stays.
+ */
+
+typedef void (*kmsvnc_convert_fn)(const char *, int, int, char *);
+
+static kmsvnc_convert_fn convert_for_format(uint32_t fmt) {
+    if (fmt == KMSVNC_FOURCC_TO_INT('X', 'R', '2', '4') || fmt == KMSVNC_FOURCC_TO_INT('A', 'R', '2', '4'))
+        return convert_bgra_to_rgba;
+    // XBGR/ABGR8888 are R,G,B,X in memory: what the VNC server uses
+    if (fmt == KMSVNC_FOURCC_TO_INT('X', 'B', '2', '4') || fmt == KMSVNC_FOURCC_TO_INT('A', 'B', '2', '4'))
+        return convert_copy;
+    return NULL;
+}
+
+static void fb_close_handles(int fd, drmModeFB2 *fb) {
+    for (int i = 0; i < 4; i++) {
+        uint32_t h = fb->handles[i];
+        if (!h) continue;
+        int seen = 0;
+        for (int j = 0; j < i; j++) if (fb->handles[j] == h) seen = 1;
+        if (seen) continue;
+        struct drm_gem_close c = { .handle = h };
+        drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
+    }
+}
+
+// Map fb's first plane read-only. On success *mapped, *size and *prime_fd
+// (-1 when the dumb path was used) are set.
+static int fb_map(drmModeFB2 *fb, char **mapped, size_t *size, int *prime_fd) {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    size_t need = (size_t)fb->offsets[0] + (size_t)fb->pitches[0] * fb->height;
+    *prime_fd = -1;
+
+    int pfd = -1;
+    if (drmPrimeHandleToFD(drm->drm_fd, fb->handles[0], DRM_CLOEXEC | DRM_RDWR, &pfd) == 0 && pfd >= 0) {
+        off_t end = lseek(pfd, 0, SEEK_END);
+        size_t len = end > 0 ? (size_t)end : need;
+        char *m = mmap(NULL, len, PROT_READ, MAP_SHARED, pfd, 0);
+        if (m != MAP_FAILED) {
+            *mapped = m;
+            *size = len;
+            *prime_fd = pfd;
+            return 0;
+        }
+        KMSVNC_DEBUG("dma-buf mmap of fb %u failed (%s), trying dumb map\n", fb->fb_id, strerror(errno));
+        close(pfd);
+    }
+
+    struct drm_mode_map_dumb mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.handle = fb->handles[0];
+    if (drmIoctl(drm->drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq)) {
+        KMSVNC_DEBUG("dumb map of fb %u failed: %s\n", fb->fb_id, strerror(errno));
+        return 1;
+    }
+    char *m = mmap(NULL, need, PROT_READ, MAP_SHARED, drm->drm_fd, mreq.offset);
+    if (m == MAP_FAILED) {
+        KMSVNC_DEBUG("mmap of fb %u failed: %s\n", fb->fb_id, strerror(errno));
+        return 1;
+    }
+    *mapped = m;
+    *size = need;
+    return 0;
+}
+
+// Checks a framebuffer can be captured; prints why not (once per fb).
+static kmsvnc_convert_fn fb_check(drmModeFB2 *fb) {
+    kmsvnc_convert_fn conv = convert_for_format(fb->pixel_format);
+    const char *why = NULL;
+    if (!conv) why = "pixel format not supported";
+    else if (fb->modifier != DRM_FORMAT_MOD_NONE && fb->modifier != DRM_FORMAT_MOD_LINEAR) why = "not a linear buffer";
+    else if (fb->handles[1] && fb->handles[1] != fb->handles[0]) why = "multi-planar buffer";
+    else if (fb->pitches[0] < fb->width * BYTES_PER_PIXEL) why = "pitch smaller than width";
+    if (why) {
+        char *name = drmGetFormatName(fb->pixel_format);
+        fprintf(stderr, "Skipping framebuffer %u (%ux%u %s, modifier 0x%llx): %s\n",
+            fb->fb_id, fb->width, fb->height, name ? name : "?", (unsigned long long)fb->modifier, why);
+        free(name);
+        return NULL;
+    }
+    return conv;
+}
+
+static void drm_unmap_current(void) {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    if (drm->mapped && drm->mapped != MAP_FAILED) munmap(drm->mapped, drm->mmap_size);
+    drm->mapped = NULL;
+    if (drm->prime_fd > 0) close(drm->prime_fd);
+    drm->prime_fd = 0;
+}
+
+// Install fb as the captured framebuffer (takes ownership of fb).
+static int drm_follow_install(drmModeFB2 *fb) {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    kmsvnc_convert_fn conv = fb_check(fb);
+    char *mapped = NULL;
+    size_t size = 0;
+    int pfd = -1;
+    if (!conv || fb_map(fb, &mapped, &size, &pfd)) {
+        drm->skip_fb_id = fb->fb_id;
+        fb_close_handles(drm->drm_fd, fb);
+        drmModeFreeFB2(fb);
+        return 1;
+    }
+    // the mapping and the dma-buf keep the buffer alive
+    fb_close_handles(drm->drm_fd, fb);
+
+    drm_unmap_current();
+    if (drm->mfb) drmModeFreeFB2(drm->mfb);
+    drm->mfb = fb;
+    drm->mapped = mapped;
+    drm->mmap_size = size;
+    drm->mmap_offset = 0;
+    drm->prime_fd = pfd >= 0 ? pfd : 0;
+    drm->funcs->convert = conv;
+    drm->funcs->sync_start = pfd >= 0 ? &drm_sync_start : &drm_sync_noop;
+    drm->funcs->sync_end = pfd >= 0 ? &drm_sync_end : &drm_sync_noop;
+    drm->skip_fb_id = 0;
+    return 0;
+}
+
+static int drm_kmsbuf_follow(void) {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    drm->follow_fb = 1;
+    // drm->mfb came from drm_open; install takes it over
+    drmModeFB2 *fb = drm->mfb;
+    drm->mfb = NULL;
+    if (drm_follow_install(fb)) {
+        KMSVNC_FATAL("Cannot capture the current framebuffer\n");
+    }
+    printf("following page flips on plane %u\n", drm->plane->plane_id);
+    return 0;
+}
+
+int drm_follow_fb(char *resized) {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    *resized = 0;
+    if (!drm->follow_fb) return 0;
+
+    drmModePlane *p = drmModeGetPlane(drm->drm_fd, drm->plane->plane_id);
+    if (!p) return 0;
+    uint32_t id = p->fb_id;
+    drmModeFreePlane(p);
+    if (!id || (drm->mfb && id == drm->mfb->fb_id) || id == drm->skip_fb_id) return 0;
+
+    drmModeFB2 *fb = kmsvnc_get_fb2(drm->drm_fd, id);
+    if (!fb) return 0; // flipped away and removed already
+    uint32_t old_w = drm->mfb ? drm->mfb->width : 0;
+    uint32_t old_h = drm->mfb ? drm->mfb->height : 0;
+    if (drm_follow_install(fb)) return 0;
+    if (drm->mfb->width != old_w || drm->mfb->height != old_h) {
+        printf("framebuffer size now %ux%u\n", drm->mfb->width, drm->mfb->height);
+        *resized = 1;
+    }
+    return 0;
+}
+
+// Copy the current framebuffer into out (width*height*4, tightly packed).
+void drm_capture(char *out) {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    const char *src = drm->mapped;
+    if (drm->follow_fb) {
+        int w = drm->mfb->width, h = drm->mfb->height;
+        size_t row = (size_t)w * BYTES_PER_PIXEL;
+        src = drm->mapped + drm->mfb->offsets[0];
+        drm->funcs->sync_start(drm->prime_fd);
+        if (drm->mfb->pitches[0] != row) {
+            for (int y = 0; y < h; y++)
+                memcpy(out + y * row, src + (size_t)y * drm->mfb->pitches[0], row);
+            src = out; // convert in place
+        }
+        drm->funcs->convert(src, w, h, out);
+        drm->funcs->sync_end(drm->prime_fd);
+        return;
+    }
+    drm->funcs->sync_start(drm->prime_fd);
+    drm->funcs->convert(src, drm->mfb->width, drm->mfb->height, out);
+    drm->funcs->sync_end(drm->prime_fd);
 }
