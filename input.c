@@ -3,6 +3,10 @@
 #include <linux/uinput.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
 
 #include "input.h"
 #include "keymap.h"
@@ -65,18 +69,36 @@ int uinput_init()
     abs.absinfo.maximum = UINPUT_ABS_MAX;
     abs.absinfo.minimum = 0;
     abs.code = ABS_X;
-    INP_IOCTL_MUST(inp->uinput_fd, UI_ABS_SETUP, &abs);
-    abs.code = ABS_Y;
-    INP_IOCTL_MUST(inp->uinput_fd, UI_ABS_SETUP, &abs);
+    if (ioctl(inp->uinput_fd, UI_ABS_SETUP, &abs) == 0) {
+        abs.code = ABS_Y;
+        INP_IOCTL_MUST(inp->uinput_fd, UI_ABS_SETUP, &abs);
 
-    struct uinput_setup usetup;
-    memset(&usetup, 0, sizeof(usetup));
-    usetup.id.bustype = BUS_USB;
-    usetup.id.vendor = 0x0011;
-    usetup.id.product = 0x4514;
-    strcpy(usetup.name, "kmsvnc");
+        struct uinput_setup usetup;
+        memset(&usetup, 0, sizeof(usetup));
+        usetup.id.bustype = BUS_USB;
+        usetup.id.vendor = 0x0011;
+        usetup.id.product = 0x4514;
+        strcpy(usetup.name, "kmsvnc");
 
-    INP_IOCTL_MUST(inp->uinput_fd, UI_DEV_SETUP, &usetup);
+        INP_IOCTL_MUST(inp->uinput_fd, UI_DEV_SETUP, &usetup);
+    }
+    else {
+        // UI_ABS_SETUP / UI_DEV_SETUP need Linux >= 4.5; older kernels take the
+        // legacy uinput_user_dev struct written to the device instead.
+        struct uinput_user_dev udev;
+        memset(&udev, 0, sizeof(udev));
+        udev.id.bustype = BUS_USB;
+        udev.id.vendor = 0x0011;
+        udev.id.product = 0x4514;
+        strcpy(udev.name, "kmsvnc");
+        udev.absmin[ABS_X] = 0;
+        udev.absmax[ABS_X] = UINPUT_ABS_MAX;
+        udev.absmin[ABS_Y] = 0;
+        udev.absmax[ABS_Y] = UINPUT_ABS_MAX;
+        if (write(inp->uinput_fd, &udev, sizeof(udev)) != sizeof(udev)) {
+            KMSVNC_FATAL("Failed to set up legacy uinput device: %s\n", strerror(errno));
+        }
+    }
     INP_IOCTL_MUST(inp->uinput_fd, UI_DEV_CREATE);
 
     inp->keystate = malloc(UINPUT_MAX_KEY);

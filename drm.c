@@ -32,6 +32,52 @@
 
 extern struct kmsvnc_data *kmsvnc;
 
+/*
+ * drmModeGetFB2 needs the GETFB2 ioctl (Linux >= 5.7). Older kernels, such as the
+ * 4.4 BSP kernels on Rockchip handhelds, only have GETFB. Fall back to it and build
+ * an equivalent single-plane, linear drmModeFB2 from depth/bpp.
+ * The result is always freeable with drmModeFreeFB2 (which calls drmFree == free).
+ */
+static drmModeFB2Ptr kmsvnc_get_fb2(int fd, uint32_t fb_id) {
+    drmModeFB2Ptr fb2 = drmModeGetFB2(fd, fb_id);
+    if (fb2) return fb2;
+    int fb2_errno = errno;
+
+    drmModeFBPtr fb = drmModeGetFB(fd, fb_id);
+    if (!fb) {
+        errno = fb2_errno;
+        return NULL;
+    }
+
+    uint32_t format = 0;
+    if (fb->bpp == 32 && fb->depth == 24) format = KMSVNC_FOURCC_TO_INT('X', 'R', '2', '4');
+    else if (fb->bpp == 32 && fb->depth == 32) format = KMSVNC_FOURCC_TO_INT('A', 'R', '2', '4');
+    else if (fb->bpp == 32 && fb->depth == 30) format = KMSVNC_FOURCC_TO_INT('X', 'R', '3', '0');
+    else if (fb->bpp == 16 && fb->depth == 16) format = KMSVNC_FOURCC_TO_INT('R', 'G', '1', '6');
+
+    fb2 = calloc(1, sizeof(*fb2));
+    if (!fb2) {
+        drmModeFreeFB(fb);
+        errno = ENOMEM;
+        return NULL;
+    }
+    fb2->fb_id = fb->fb_id;
+    fb2->width = fb->width;
+    fb2->height = fb->height;
+    fb2->pixel_format = format;
+    fb2->modifier = DRM_FORMAT_MOD_LINEAR;
+    fb2->flags = 0;
+    fb2->handles[0] = fb->handle;
+    fb2->pitches[0] = fb->pitch;
+    fb2->offsets[0] = 0;
+    drmModeFreeFB(fb);
+
+    if (kmsvnc->debug_enabled) {
+        fprintf(stderr, "GETFB2 unavailable (%s), using legacy GETFB for fb %u\n", strerror(fb2_errno), fb_id);
+    }
+    return fb2;
+}
+
 static int check_pixfmt_non_vaapi() {
     if (
         kmsvnc->drm->mfb->pixel_format != KMSVNC_FOURCC_TO_INT('X', 'R', '2', '4') &&
@@ -403,7 +449,7 @@ int drm_dump_cursor_plane(char **data, int *width, int *height) {
         return 1;
     }
     if (drm->cursor_mfb) drmModeFreeFB2(drm->cursor_mfb);
-    drm->cursor_mfb = drmModeGetFB2(drm->drm_fd, drm->cursor_plane->fb_id);
+    drm->cursor_mfb = kmsvnc_get_fb2(drm->drm_fd, drm->cursor_plane->fb_id);
     if (!drm->cursor_mfb) {
         KMSVNC_DEBUG("Cursor framebuffer missing\n");
         return 1;
@@ -590,7 +636,7 @@ int drm_open() {
     }
 #endif
 
-    drm->mfb = drmModeGetFB2(drm->drm_fd, drm->plane->fb_id);
+    drm->mfb = kmsvnc_get_fb2(drm->drm_fd, drm->plane->fb_id);
     if (!drm->mfb) {
         KMSVNC_FATAL("Failed to get framebuffer %u: %s\n", drm->plane->fb_id, strerror(errno));
     }
